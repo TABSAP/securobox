@@ -9,6 +9,7 @@ import 'package:video_player_app/models/app_models.dart';
 import 'package:video_player_app/notifications_screen/notification_preview_sheet.dart';
 import 'package:video_player_app/services/media_service.dart';
 import 'package:video_player_app/utils/app_rating.dart';
+import 'package:video_player_app/utils/app_update_controller.dart';
 import 'package:video_player_app/utils/category_service.dart';
 import 'package:video_player_app/utils/category_lock_service.dart';
 import 'package:video_player_app/utils/category_style.dart';
@@ -20,6 +21,7 @@ import 'package:video_player_app/utils/media_importer.dart';
 import 'package:video_player_app/utils/notification_service.dart';
 import 'package:video_player_app/utils/responsive.dart';
 import 'package:video_player_app/utils/session_manager.dart';
+import 'package:video_player_app/utils/vault_context.dart';
 import 'package:video_player_app/views/screens/categories/category_management_screen.dart';
 import 'package:video_player_app/views/screens/deleted_video_screen/deleted_video_screen.dart';
 import 'package:video_player_app/views/screens/home_screen/home_screen.dart';
@@ -27,6 +29,8 @@ import 'package:video_player_app/views/screens/secure_camera/secure_camera_scree
 import 'package:video_player_app/widgets/app_loader.dart';
 import 'package:video_player_app/widgets/app_section_header.dart';
 import 'package:video_player_app/widgets/app_spacing.dart';
+import 'package:video_player_app/widgets/app_update_dialog.dart';
+import 'package:video_player_app/widgets/liquid_bottom_nav.dart';
 import 'package:video_player_app/widgets/liquid_glass_surface.dart';
 import 'package:video_player_app/widgets/vault_thumbnail.dart';
 
@@ -60,6 +64,9 @@ class HomeDashboardState extends State<HomeDashboard> {
       final q = _searchController.text.trim();
       if (q != _query) setState(() => _query = q);
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _maybeShowUpdatePrompt();
+    });
   }
 
   @override
@@ -72,6 +79,48 @@ class HomeDashboardState extends State<HomeDashboard> {
 
   void _onRevision() {
     if (mounted) _load();
+  }
+
+  Future<void> _maybeShowUpdatePrompt() async {
+    if (!mounted || VaultContext.instance.isDecoy || !_isHomeForeground) return;
+    if (AppNav.tab.value != 0 ||
+        SessionManager.instance.shouldLock.value ||
+        _isImportFlowActive) {
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return;
+
+    final prompt = await AppUpdateController.instance.checkForPrompt();
+    if (!mounted || prompt == null || !_isHomeForeground) return;
+
+    // The user may have navigated, started an import or been locked while the
+    // check was in flight. Never interrupt those flows with an update prompt.
+    if (VaultContext.instance.isDecoy ||
+        !_isHomeForeground ||
+        AppNav.tab.value != 0 ||
+        SessionManager.instance.shouldLock.value ||
+        _isImportFlowActive) {
+      return;
+    }
+    final currentRoute = ModalRoute.of(context);
+    if (currentRoute != null && !currentRoute.isCurrent) return;
+    if (!mounted) return;
+
+    final action = await showAppUpdateDialog(
+      context,
+      mandatory: prompt.mandatory,
+      onUpdateNow: () => AppUpdateController.instance.openStore(prompt),
+    );
+    if (!prompt.mandatory &&
+        (action == null || action == AppUpdateAction.later)) {
+      await AppUpdateController.instance.rememberLater(prompt);
+    }
+  }
+
+  bool get _isHomeForeground {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
   }
 
   Future<void> refresh() => _load();

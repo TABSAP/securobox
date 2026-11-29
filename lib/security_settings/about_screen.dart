@@ -5,11 +5,15 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:video_player_app/models/app_update_models.dart';
 import 'package:video_player_app/security_settings/decoy_setup_screen.dart';
+import 'package:video_player_app/utils/app_update_controller.dart';
+import 'package:video_player_app/utils/app_update_messages.dart';
 import 'package:video_player_app/utils/liquid_colors.dart';
 import 'package:video_player_app/widgets/app_brand_icon.dart';
 import 'package:video_player_app/widgets/app_section_header.dart';
 import 'package:video_player_app/widgets/app_spacing.dart';
+import 'package:video_player_app/widgets/app_update_dialog.dart';
 import 'package:video_player_app/widgets/liquid_glass_surface.dart';
 import 'package:video_player_app/widgets/liquid_glass_button.dart';
 
@@ -138,6 +142,8 @@ class AboutScreen extends StatelessWidget {
             );
           },
         ),
+        AppSpace.h8,
+        const _UpdateCheckButton(),
       ],
     );
   }
@@ -324,6 +330,173 @@ class AboutScreen extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _UpdateCheckButton extends StatefulWidget {
+  const _UpdateCheckButton();
+
+  @override
+  State<_UpdateCheckButton> createState() => _UpdateCheckButtonState();
+}
+
+enum _UpdateStatusKind { none, success, error }
+
+class _UpdateCheckButtonState extends State<_UpdateCheckButton> {
+  bool _busy = false;
+  String? _statusMessage;
+  _UpdateStatusKind _statusKind = _UpdateStatusKind.none;
+  bool _canRetry = false;
+
+  Future<void> _check() async {
+    if (_busy) return;
+    HapticFeedback.lightImpact();
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+      _statusKind = _UpdateStatusKind.none;
+      _canRetry = false;
+    });
+    try {
+      final result = await AppUpdateController.instance.checkManually();
+      if (!mounted) return;
+
+      if (result.hasUpdate) {
+        final prompt = result.prompt!;
+        final action = await showAppUpdateDialog(
+          context,
+          mandatory: prompt.mandatory,
+          onUpdateNow: () => AppUpdateController.instance.openStore(prompt),
+        );
+        if (!prompt.mandatory &&
+            (action == null || action == AppUpdateAction.later)) {
+          await AppUpdateController.instance.rememberLater(prompt);
+        }
+        return;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        if (result.status == UpdateCheckStatus.upToDate) {
+          _statusKind = _UpdateStatusKind.success;
+          _statusMessage = 'You’re on the latest version.';
+          _canRetry = false;
+        } else {
+          _statusKind = _UpdateStatusKind.error;
+          _statusMessage = manualUpdateErrorMessage(result.reason);
+          _canRetry = manualUpdateCanRetry(result.reason);
+        }
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Color get _statusColor => switch (_statusKind) {
+    _UpdateStatusKind.success => LiquidColors.success,
+    _UpdateStatusKind.error => LiquidColors.error,
+    _UpdateStatusKind.none => LiquidColors.textSecondary,
+  };
+
+  IconData get _statusIcon => switch (_statusKind) {
+    _UpdateStatusKind.success => Icons.check_circle_outline_rounded,
+    _UpdateStatusKind.error => Icons.error_outline_rounded,
+    _UpdateStatusKind.none => Icons.info_outline_rounded,
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: double.infinity,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TextButton.icon(
+            onPressed: _busy ? null : _check,
+            style: TextButton.styleFrom(
+              foregroundColor: LiquidColors.textSecondary,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              visualDensity: VisualDensity.compact,
+            ),
+            icon: _busy
+                ? SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: LiquidColors.textSecondary,
+                    ),
+                  )
+                : const Icon(Icons.refresh_rounded, size: 16),
+            label: Text(
+              _busy ? 'Checking for updates…' : 'Check for updates',
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ),
+          AnimatedSwitcher(
+            duration: const Duration(milliseconds: 180),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            child: _statusMessage == null
+                ? const SizedBox.shrink(key: ValueKey('no-update-status'))
+                : Padding(
+                    key: ValueKey(_statusMessage),
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _statusCard(),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _statusCard() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: LiquidColors.surfaceMuted,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: LiquidColors.cardBorder),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(_statusIcon, color: _statusColor, size: 18),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              _statusMessage!,
+              style: TextStyle(
+                color: LiquidColors.textSecondary,
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+          ),
+          if (_canRetry) ...[
+            const SizedBox(width: 4),
+            TextButton(
+              onPressed: _busy ? null : _check,
+              style: TextButton.styleFrom(
+                foregroundColor: LiquidColors.textPrimary,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.compact,
+              ),
+              child: const Text(
+                'Retry',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
