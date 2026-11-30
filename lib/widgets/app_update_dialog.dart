@@ -148,7 +148,7 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      'A new version is ready. Update now for the latest improvements.',
+                      'A new version of SecuroBox is available. Update now for the latest improvements.',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                         color: LiquidColors.textSecondary,

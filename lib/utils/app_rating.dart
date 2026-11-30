@@ -4,11 +4,12 @@ import 'package:in_app_review/in_app_review.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:video_player_app/config/app_release_config.dart';
+
 class AppRating {
   AppRating._();
 
-  static const _packageId = 'app.securobox.vault';
-  static const _appStoreId = '';
+  static const _appStoreId = AppReleaseConfig.iosAppId;
 
   static const _kImportCountKey = 'rating_import_count';
   static const _kAskedKey = 'rating_asked_v1';
@@ -32,9 +33,7 @@ class AppRating {
     if (Platform.isIOS) {
       if (_appStoreId.isNotEmpty) {
         final launched = await _launch(
-          Uri.parse(
-            'https://apps.apple.com/app/id$_appStoreId?action=write-review',
-          ),
+          Uri.parse('${AppReleaseConfig.iosStoreUrl}?action=write-review'),
         );
         if (launched) return;
         try {
@@ -44,10 +43,8 @@ class AppRating {
       return;
     }
 
-    if (await _launch(Uri.parse('market://details?id=$_packageId'))) return;
-    await _launch(
-      Uri.parse('https://play.google.com/store/apps/details?id=$_packageId'),
-    );
+    if (await _launch(Uri.parse(AppReleaseConfig.androidMarketUrl))) return;
+    await _launch(Uri.parse(AppReleaseConfig.androidStoreUrl));
   }
 
   static Future<bool> _launch(Uri uri) async {

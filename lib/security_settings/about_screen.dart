@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:video_player_app/config/app_release_config.dart';
 import 'package:video_player_app/models/app_update_models.dart';
 import 'package:video_player_app/security_settings/decoy_setup_screen.dart';
 import 'package:video_player_app/utils/app_update_controller.dart';
@@ -241,9 +242,7 @@ class AboutScreen extends StatelessWidget {
       icon: Icons.star_rounded,
       onPressed: () async {
         HapticFeedback.lightImpact();
-        final url = Uri.parse(
-          'https://play.google.com/store/apps/details?id=app.securobox.vault',
-        );
+        final url = Uri.parse(AppReleaseConfig.androidStoreUrl);
         if (await canLaunchUrl(url)) {
           await launchUrl(url, mode: LaunchMode.externalApplication);
         }

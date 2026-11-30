@@ -67,6 +67,29 @@ void main() {
       expect(beta < release, isTrue);
       expect(AppVersion.tryParse('1.0.0-1')! < alpha, isTrue);
     });
+
+    test('covers the required comparison matrix', () {
+      expect(
+        AppVersion.tryParse('1.0.0')! < AppVersion.tryParse('1.0.1')!,
+        isTrue,
+      );
+      expect(
+        AppVersion.tryParse('1.0.9')! < AppVersion.tryParse('1.0.10')!,
+        isTrue,
+      );
+      expect(
+        AppVersion.tryParse('1.0.9')! < AppVersion.tryParse('1.1.0')!,
+        isTrue,
+      );
+      expect(
+        AppVersion.tryParse('1.9.9')! < AppVersion.tryParse('2.0')!,
+        isTrue,
+      );
+      expect(AppVersion.tryParse('1.0'), AppVersion.tryParse('1.0.0'));
+      expect(AppVersion.tryParse('1.0.0.0'), AppVersion.tryParse('1.0.0'));
+      expect(AppVersion.tryParse(null), isNull);
+      expect(AppVersion.tryParse(''), isNull);
+    });
   });
 
   group('PlatformUpdateConfig', () {
@@ -78,6 +101,8 @@ void main() {
         'latest_version': '1.0.3',
         'minimum_supported_version': '1.0.1',
         'force_update': true,
+        'latest_version_code': 12,
+        'minimum_supported_version_code': 9,
         'store_url':
             'https://play.google.com/store/apps/details?id=app.securobox.vault',
         'release_notes': 'notes',
@@ -85,9 +110,58 @@ void main() {
 
       expect(config.latest.toString(), '1.0.3');
       expect(config.minimumSupported?.toString(), '1.0.1');
+      expect(config.latestVersionCode, 12);
+      expect(config.minimumSupportedVersionCode, 9);
       expect(config.forceUpdate, isTrue);
       expect(config.storeUrl, contains('play.google.com'));
       expect(config.releaseNotes, 'notes');
+    });
+
+    test('compares version codes when version names match', () {
+      final config = parse({
+        'latest_version': '1.0.1',
+        'latest_version_code': 8,
+        'minimum_supported_version': '1.0.1',
+        'minimum_supported_version_code': 8,
+      })!;
+      final installed = AppVersion.tryParse('1.0.1')!;
+
+      expect(config.isNewerThan(installed, installedCode: 7), isTrue);
+      expect(config.isNewerThan(installed, installedCode: 8), isFalse);
+      expect(config.isNewerThan(installed), isFalse);
+      expect(config.isMandatoryFor(installed, installedCode: 7), isTrue);
+      expect(config.isMandatoryFor(installed, installedCode: 8), isFalse);
+    });
+
+    test('version names outrank version codes', () {
+      final config = parse({
+        'latest_version': '1.0.0',
+        'latest_version_code': 999,
+      })!;
+      final installed = AppVersion.tryParse('1.0.1')!;
+      expect(config.isNewerThan(installed, installedCode: 7), isFalse);
+
+      final newerName = parse({
+        'latest_version': '1.0.2',
+        'latest_version_code': 1,
+      })!;
+      expect(newerName.isNewerThan(installed, installedCode: 7), isTrue);
+    });
+
+    test('invalid version codes are ignored', () {
+      final config = parse({
+        'latest_version': '1.0.2',
+        'latest_version_code': -1,
+        'minimum_supported_version_code': 'not-a-code',
+      })!;
+      expect(config.latestVersionCode, isNull);
+      expect(config.minimumSupportedVersionCode, isNull);
+
+      final stringCode = parse({
+        'latest_version': '1.0.2',
+        'latest_version_code': '12',
+      })!;
+      expect(stringCode.latestVersionCode, 12);
     });
 
     test(
@@ -184,6 +258,32 @@ void main() {
         UpdateConfig.tryParse({
           'android': {'latest_version': 'bad'},
           'ios': {'latest_version': 'also-bad'},
+        }),
+        isNull,
+      );
+    });
+
+    test('supports a flat trusted force-update policy', () {
+      final config = UpdateConfig.tryParse({
+        'enabled': true,
+        'latest_version': '1.1.2',
+        'minimum_supported_version': '1.0.1',
+        'force_update': true,
+      })!;
+
+      expect(config.android?.latest.toString(), '1.1.2');
+      expect(config.ios?.latest.toString(), '1.1.2');
+      expect(config.android?.minimumSupported?.toString(), '1.0.1');
+      expect(config.ios?.minimumSupported?.toString(), '1.0.1');
+      expect(config.android?.forceUpdate, isTrue);
+    });
+
+    test('a disabled policy is ignored', () {
+      expect(
+        UpdateConfig.tryParse({
+          'enabled': false,
+          'latest_version': '1.1.2',
+          'minimum_supported_version': '1.0.0',
         }),
         isNull,
       );

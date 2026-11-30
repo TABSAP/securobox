@@ -152,6 +152,8 @@ class PlatformUpdateConfig {
     required this.forceUpdate,
     required this.storeUrl,
     required this.releaseNotes,
+    this.latestVersionCode,
+    this.minimumSupportedVersionCode,
   });
 
   final AppVersion latest;
@@ -171,9 +173,46 @@ class PlatformUpdateConfig {
   /// Backend metadata only; never rendered in the prompt.
   final String? releaseNotes;
 
-  bool isMandatoryFor(AppVersion installed) {
+  /// Optional published version code (Android `versionCode`). Used only when
+  /// the version names are equal; it never turns a downgrade into an update.
+  final int? latestVersionCode;
+
+  /// Releases at exactly [minimumSupported] with an older code are mandatory.
+  final int? minimumSupportedVersionCode;
+
+  /// True when [latest] is newer by name, or the names match and the published
+  /// version code is higher than the installed code.
+  bool isNewerThan(AppVersion installed, {int? installedCode}) {
+    if (latest > installed) return true;
+    if (latest < installed) return false;
+
+    final latestCode = latestVersionCode;
+    return latestCode != null &&
+        installedCode != null &&
+        latestCode > installedCode;
+  }
+
+  bool isMandatoryFor(AppVersion installed, {int? installedCode}) {
     final minimum = minimumSupported;
-    return minimum != null && installed < minimum;
+    if (minimum == null) return false;
+    if (installed < minimum) return true;
+    if (installed > minimum) return false;
+
+    // Same version name: a lower build/version code than the minimum is also
+    // unsupported when the backend supplies both codes.
+    final minimumCode = minimumSupportedVersionCode;
+    return minimumCode != null &&
+        installedCode != null &&
+        installedCode < minimumCode;
+  }
+
+  static int? _readVersionCode(Object? raw) {
+    if (raw is int && raw >= 0) return raw;
+    if (raw is String) {
+      final parsed = int.tryParse(raw.trim());
+      if (parsed != null && parsed >= 0) return parsed;
+    }
+    return null;
   }
 
   /// Returns `null` when [raw] cannot provide a trustworthy latest version.
@@ -212,6 +251,10 @@ class PlatformUpdateConfig {
       forceUpdate: raw['force_update'] == true,
       storeUrl: storeUrl,
       releaseNotes: releaseNotes,
+      latestVersionCode: _readVersionCode(raw['latest_version_code']),
+      minimumSupportedVersionCode: _readVersionCode(
+        raw['minimum_supported_version_code'],
+      ),
     );
   }
 }
@@ -233,10 +276,20 @@ class UpdateConfig {
 
   static UpdateConfig? tryParse(Object? raw) {
     if (raw is! Map) return null;
+    if (raw['enabled'] == false) return null;
+
     final android = PlatformUpdateConfig.tryParse(raw['android']);
     final ios = PlatformUpdateConfig.tryParse(raw['ios']);
-    if (android == null && ios == null) return null;
-    return UpdateConfig(android: android, ios: ios);
+    if (android != null || ios != null) {
+      return UpdateConfig(android: android, ios: ios);
+    }
+
+    // Optional flat trusted policy:
+    // {"enabled": true, "latest_version": "...",
+    //  "minimum_supported_version": "...", "force_update": false}
+    final flat = PlatformUpdateConfig.tryParse(raw);
+    if (flat == null) return null;
+    return UpdateConfig(android: flat, ios: flat);
   }
 }
 

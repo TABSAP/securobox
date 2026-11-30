@@ -45,7 +45,7 @@ void main() {
     expect(find.text('Update Available'), findsOneWidget);
     expect(
       find.text(
-        'A new version is ready. Update now for the latest improvements.',
+        'A new version of SecuroBox is available. Update now for the latest improvements.',
       ),
       findsOneWidget,
     );

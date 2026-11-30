@@ -9,47 +9,40 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'package:video_player_app/config/app_release_config.dart';
 import 'package:video_player_app/models/app_update_models.dart';
+import 'package:video_player_app/services/store_release_source.dart';
 
-/// Fetches and validates the app update manifest.
+/// Production update checker.
 ///
-/// The backend is intentionally a static JSON file (no account, no vault data,
-/// no authentication), hosted at the project's GitHub Pages site by default.
-/// A deployment can override it at build time:
+/// Version discovery comes from the public stores, not from a bespoke backend:
+///  * iOS: Apple's public Lookup API (`country=pk`, no App Store Connect key).
+///  * Android: a small, validated reader for the public Play listing.
 ///
-///   flutter build appbundle --release \
-///     --dart-define=SECUROBOX_UPDATE_CONFIG_URL=https://example.com/update.json
+/// The optional policy manifest only supplies minimum-supported/force policy
+/// and optional version codes. If it is unavailable or invalid, store-based
+/// checks still work normally and nothing is forced.
 ///
-/// Update checks can be disabled entirely with:
+/// Install-time identity is read dynamically from package_info_plus:
+///  * Android `versionName` + `versionCode`.
+///  * iOS `CFBundleShortVersionString` + `CFBundleVersion`.
 ///
-///   --dart-define=SECUROBOX_UPDATE_ENABLED=false
-///
-/// Expected payload (Android and iOS sections are independent):
-///
-///   {
-///     "android": {
-///       "latest_version": "1.0.2",
-///       "minimum_supported_version": "1.0.0",
-///       "force_update": false,
-///       "store_url": "https://play.google.com/store/apps/details?id=app.securobox.vault",
-///       "release_notes": "backend metadata only"
-///     },
-///     "ios": { ... }
-///   }
-///
-/// The latest version is never hardcoded in Dart source.
+/// The compiled fallback URLs live in AppReleaseConfig only. Update checks are
+/// started after the home screen is visible and are skipped entirely offline;
+/// this class does not import or touch vault, PIN, biometric or key storage.
 class AppUpdateService {
   AppUpdateService({
     String? endpoint,
     bool? enabled,
     http.Client? client,
+    StoreReleaseSource? storeSource,
     Future<String> Function()? installedVersionLoader,
+    Future<int?> Function()? installedVersionCodeLoader,
     Future<bool> Function()? connectivityCheck,
     Future<SharedPreferences> Function()? preferencesLoader,
     DateTime Function()? clock,
     UpdatePlatform? platform,
     Future<bool> Function(Uri)? storeLauncher,
-    String? iosStoreUrlFallback,
     Duration checkInterval = defaultCheckInterval,
     Duration requestTimeout = defaultRequestTimeout,
   }) : _endpoint = (endpoint ?? defaultConfigUrl).trim(),
@@ -57,18 +50,25 @@ class AppUpdateService {
        _client = client ?? http.Client(),
        _installedVersionLoader =
            installedVersionLoader ?? _loadInstalledVersion,
+       _installedVersionCodeLoader =
+           installedVersionCodeLoader ?? _loadInstalledVersionCode,
        _connectivityCheck = connectivityCheck ?? _hasConnectivity,
        _preferencesLoader = preferencesLoader ?? SharedPreferences.getInstance,
        _clock = clock ?? (() => DateTime.now()),
        _platform = platform ?? _detectPlatform(),
        _storeLauncher = storeLauncher ?? _launchExternal,
-       _iosStoreUrlFallback = iosStoreUrlFallback ?? defaultIosStoreUrl,
        _checkInterval = checkInterval,
-       _requestTimeout = requestTimeout;
+       _requestTimeout = requestTimeout {
+    _storeSource =
+        storeSource ?? _defaultStoreSource(_platform, _client, _requestTimeout);
+  }
 
   static final AppUpdateService instance = AppUpdateService();
 
-  /// Backend manifest. Override with `--dart-define=SECUROBOX_UPDATE_CONFIG_URL`.
+  /// Optional force-update policy. Also accepts a compile-time override:
+  ///   --dart-define=SECUROBOX_UPDATE_CONFIG_URL=https://...
+  /// Set it to an empty string to disable policy fetching while retaining
+  /// public-store version checks.
   static const String defaultConfigUrl = String.fromEnvironment(
     'SECUROBOX_UPDATE_CONFIG_URL',
     defaultValue: 'https://tabsap.github.io/securobox/update.json',
@@ -80,34 +80,35 @@ class AppUpdateService {
     defaultValue: true,
   );
 
-  static const String androidPackageId = 'app.securobox.vault';
-  static const String iosAppStoreId = '6787632685';
-  static const String defaultAndroidStoreUrl =
-      'https://play.google.com/store/apps/details?id=$androidPackageId';
-  static const String defaultIosStoreUrl =
-      'https://apps.apple.com/app/id$iosAppStoreId';
+  static const String androidPackageId = AppReleaseConfig.androidApplicationId;
+  static const String iosAppStoreId = AppReleaseConfig.iosAppId;
+  static const String defaultAndroidStoreUrl = AppReleaseConfig.androidStoreUrl;
+  static const String defaultIosStoreUrl = AppReleaseConfig.iosStoreUrl;
 
   static const Duration defaultCheckInterval = Duration(hours: 6);
-  static const Duration defaultRequestTimeout = Duration(seconds: 5);
-  static const int maxResponseBytes = 64 * 1024;
+  static const Duration defaultRequestTimeout = Duration(seconds: 10);
+  static const int maxPolicyResponseBytes = 64 * 1024;
 
-  @visibleForTesting
-  static const String cacheKey = 'app_update_config_cache_v2';
+  static const String policyCacheKey = 'app_update_config_cache_v2';
+  static const String storeCacheKey = 'app_store_release_cache_v2';
 
-  static final Uri _defaultAndroidStoreUri = Uri.parse(defaultAndroidStoreUrl);
+  /// Backwards-compatible alias for the policy cache.
+  static const String cacheKey = policyCacheKey;
 
   final String _endpoint;
   final bool _enabled;
   final http.Client _client;
   final Future<String> Function() _installedVersionLoader;
+  final Future<int?> Function() _installedVersionCodeLoader;
   final Future<bool> Function() _connectivityCheck;
   final Future<SharedPreferences> Function() _preferencesLoader;
   final DateTime Function() _clock;
   final UpdatePlatform _platform;
   final Future<bool> Function(Uri) _storeLauncher;
-  final String _iosStoreUrlFallback;
   final Duration _checkInterval;
   final Duration _requestTimeout;
+
+  late final StoreReleaseSource _storeSource;
 
   Future<UpdateCheckResult>? _inFlight;
 
@@ -130,21 +131,13 @@ class AppUpdateService {
     if (!_enabled) {
       return const UpdateCheckResult.skipped('disabled');
     }
-    if (_endpoint.isEmpty) {
-      return const UpdateCheckResult.skipped('not-configured');
-    }
     if (_platform == UpdatePlatform.other) {
       return const UpdateCheckResult.skipped('unsupported-platform');
     }
 
-    final uri = Uri.tryParse(_endpoint);
-    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
-      return const UpdateCheckResult.failed('invalid-endpoint');
-    }
-
     try {
-      // Offline-first: no network path means no check and no prompt. This runs
-      // only after the home screen is visible, never before vault unlock.
+      // Never touch the network or vault when offline. This runs only after
+      // the home screen is visible (i.e. after unlock when a lock is enabled).
       if (!await _connectivityCheck()) {
         return const UpdateCheckResult.skipped('offline');
       }
@@ -154,46 +147,191 @@ class AppUpdateService {
       if (installed == null) {
         return const UpdateCheckResult.skipped('invalid-installed-version');
       }
+      final installedCode = await _readInstalledVersionCode();
 
-      UpdateConfig? config;
-      if (!forceRefresh) {
-        final cached = await _readCache();
-        if (cached != null && cached.forPlatform(_platform) != null) {
-          config = cached;
+      // Store lookup is authoritative for what is actually published. The
+      // policy manifest runs in parallel but can never fail the check.
+      final storeFuture = _storeRelease(forceRefresh: forceRefresh);
+      final policyFuture = _policyForPlatform(forceRefresh: forceRefresh);
+
+      final storeResult = await storeFuture;
+      final release = storeResult.release;
+      if (release == null) {
+        if (kDebugMode) {
+          debugPrint(
+            '[SecuroBox update] store lookup failed: ${storeResult.reason}',
+          );
         }
-      }
-      if (config == null) {
-        final fetched = await _fetch(uri);
-        config = fetched.config;
-        if (config == null) {
-          return UpdateCheckResult.failed(fetched.reason ?? 'unavailable');
-        }
+        return UpdateCheckResult.failed(storeResult.reason ?? 'unavailable');
       }
 
-      final platformConfig = config.forPlatform(_platform);
-      if (platformConfig == null) {
-        return const UpdateCheckResult.skipped('no-config-for-platform');
-      }
-      if (platformConfig.latest <= installed) {
+      final policy = await policyFuture;
+      final config = _mergeStoreAndPolicy(release, policy);
+
+      if (!config.isNewerThan(installed, installedCode: installedCode)) {
         return UpdateCheckResult.upToDate(
           installed: installed,
-          platformConfig: platformConfig,
+          platformConfig: config,
         );
       }
 
       return UpdateCheckResult.available(
         installed: installed,
-        platformConfig: platformConfig,
-        mandatory: platformConfig.isMandatoryFor(installed),
+        platformConfig: config,
+        mandatory: config.isMandatoryFor(
+          installed,
+          installedCode: installedCode,
+        ),
       );
     } catch (_) {
-      // Any network, parse or storage failure is silent. A failed or invalid
-      // check must never force an update or interfere with the vault.
       return const UpdateCheckResult.failed('exception');
     }
   }
 
-  Future<({UpdateConfig? config, String? reason})> _fetch(Uri uri) async {
+  PlatformUpdateConfig _mergeStoreAndPolicy(
+    PublishedRelease release,
+    PlatformUpdateConfig? policy,
+  ) {
+    var latestCode = release.versionCode;
+    AppVersion? minimum;
+    int? minimumCode;
+
+    if (policy != null) {
+      // A backend version code only applies to the same published version.
+      if (latestCode == null && policy.latest == release.version) {
+        latestCode = policy.latestVersionCode;
+      }
+
+      final candidateMinimum = policy.minimumSupported;
+      // Never demand a minimum that is newer than what the store offers.
+      if (candidateMinimum != null && candidateMinimum <= release.version) {
+        minimum = candidateMinimum;
+        minimumCode = policy.minimumSupportedVersionCode;
+      }
+    }
+
+    return PlatformUpdateConfig(
+      latest: release.version,
+      latestVersionCode: latestCode,
+      minimumSupported: minimum,
+      minimumSupportedVersionCode: minimumCode,
+      forceUpdate: policy?.forceUpdate ?? false,
+      storeUrl: null,
+      releaseNotes: release.releaseNotes ?? policy?.releaseNotes,
+    );
+  }
+
+  Future<StoreLookupResult> _storeRelease({required bool forceRefresh}) async {
+    if (!forceRefresh) {
+      final cached = await _readStoreCache();
+      if (cached != null) return StoreLookupResult.success(cached);
+    }
+
+    final result = await _storeSource.fetch();
+    final release = result.release;
+    if (release != null) {
+      await _writeStoreCache(release);
+    }
+    return result;
+  }
+
+  Future<PublishedRelease?> _readStoreCache() async {
+    try {
+      final prefs = await _preferencesLoader();
+      final raw = prefs.getString(storeCacheKey);
+      if (raw == null || raw.isEmpty) return null;
+
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      if (decoded['platform'] != _platform.name) return null;
+
+      final fetchedAt = decoded['fetched_at'];
+      if (fetchedAt is! int) return null;
+      final age = _clock().difference(
+        DateTime.fromMillisecondsSinceEpoch(fetchedAt),
+      );
+      if (age.isNegative || age >= _checkInterval) return null;
+
+      final versionRaw = decoded['version'];
+      if (versionRaw is! String) return null;
+      final version = AppVersion.tryParse(versionRaw);
+      if (version == null) return null;
+
+      final codeRaw = decoded['code'];
+      final versionCode = codeRaw is int && codeRaw >= 0 ? codeRaw : null;
+      final notesRaw = decoded['notes'];
+      final releaseNotes = notesRaw is String ? notesRaw : null;
+
+      return PublishedRelease(
+        version: version,
+        versionCode: versionCode,
+        releaseNotes: releaseNotes,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _writeStoreCache(PublishedRelease release) async {
+    try {
+      final prefs = await _preferencesLoader();
+      await prefs.setString(
+        storeCacheKey,
+        jsonEncode({
+          'fetched_at': _clock().millisecondsSinceEpoch,
+          'platform': _platform.name,
+          'version': release.version.toString(),
+          'code': release.versionCode,
+          'notes': release.releaseNotes,
+        }),
+      );
+    } catch (_) {
+      // A cache write failure only costs a future store request.
+    }
+  }
+
+  Future<PlatformUpdateConfig?> _policyForPlatform({
+    required bool forceRefresh,
+  }) async {
+    if (_endpoint.isEmpty) return null;
+
+    final uri = Uri.tryParse(_endpoint);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+      return null;
+    }
+
+    try {
+      UpdateConfig? config;
+      if (!forceRefresh) {
+        config = await _readPolicyCache();
+      }
+
+      if (config == null) {
+        final fetched = await _fetchPolicy(uri);
+        config = fetched.config;
+        if (config == null) {
+          if (kDebugMode) {
+            debugPrint(
+              '[SecuroBox update] policy unavailable: ${fetched.reason}',
+            );
+          }
+          return null;
+        }
+        final raw = fetched.raw;
+        if (raw != null) await _writePolicyCache(raw);
+      }
+
+      return config.forPlatform(_platform);
+    } catch (_) {
+      // The policy is optional; a failure must never block a store-based
+      // update or force anything.
+      return null;
+    }
+  }
+
+  Future<({UpdateConfig? config, Object? raw, String? reason})> _fetchPolicy(
+    Uri uri,
+  ) async {
     try {
       final response = await _client
           .get(
@@ -207,38 +345,36 @@ class AppUpdateService {
           .timeout(_requestTimeout);
 
       if (response.statusCode == 404) {
-        return (config: null, reason: 'not-found');
+        return (config: null, raw: null, reason: 'not-found');
       }
       if (response.statusCode != 200) {
-        return (config: null, reason: 'http-status');
+        return (config: null, raw: null, reason: 'http-status');
       }
-      if (response.bodyBytes.length > maxResponseBytes) {
-        return (config: null, reason: 'invalid-response');
+      if (response.bodyBytes.length > maxPolicyResponseBytes) {
+        return (config: null, raw: null, reason: 'invalid-response');
       }
 
       final decoded = jsonDecode(utf8.decode(response.bodyBytes));
       final config = UpdateConfig.tryParse(decoded);
       if (config == null) {
-        return (config: null, reason: 'invalid-response');
+        return (config: null, raw: null, reason: 'invalid-response');
       }
-
-      await _writeCache(decoded);
-      return (config: config, reason: null);
+      return (config: config, raw: decoded, reason: null);
     } on TimeoutException {
-      return (config: null, reason: 'timeout');
+      return (config: null, raw: null, reason: 'timeout');
     } on SocketException {
-      return (config: null, reason: 'network');
+      return (config: null, raw: null, reason: 'network');
     } on http.ClientException {
-      return (config: null, reason: 'network');
+      return (config: null, raw: null, reason: 'network');
     } catch (_) {
-      return (config: null, reason: 'invalid-response');
+      return (config: null, raw: null, reason: 'invalid-response');
     }
   }
 
-  Future<UpdateConfig?> _readCache() async {
+  Future<UpdateConfig?> _readPolicyCache() async {
     try {
       final prefs = await _preferencesLoader();
-      final raw = prefs.getString(cacheKey);
+      final raw = prefs.getString(policyCacheKey);
       if (raw == null || raw.isEmpty) return null;
 
       final decoded = jsonDecode(raw);
@@ -257,76 +393,43 @@ class AppUpdateService {
     }
   }
 
-  Future<void> _writeCache(Object config) async {
+  Future<void> _writePolicyCache(Object config) async {
     try {
       final prefs = await _preferencesLoader();
       await prefs.setString(
-        cacheKey,
+        policyCacheKey,
         jsonEncode({
           'fetched_at': _clock().millisecondsSinceEpoch,
           'config': config,
         }),
       );
     } catch (_) {
-      // A cache write failure only costs a future network request.
+      // A cache write failure only costs a future policy request.
     }
   }
 
-  /// Resolves the store URL for this platform, rejecting hostile or
-  /// wrong-app URLs from the backend.
+  /// Exact official store URL for this platform. The optional policy manifest
+  /// cannot redirect users to a different listing.
   Uri? resolveStoreUri(PlatformUpdateConfig? config) {
-    final configured = _normalizedStoreUri(config?.storeUrl);
-    if (configured != null) return configured;
-    if (_platform == UpdatePlatform.android) return _defaultAndroidStoreUri;
-    if (_platform == UpdatePlatform.ios) {
-      return _normalizedStoreUri(_iosStoreUrlFallback) ??
-          Uri.parse(defaultIosStoreUrl);
-    }
-    return null;
+    return switch (_platform) {
+      UpdatePlatform.android => Uri.parse(AppReleaseConfig.androidStoreUrl),
+      UpdatePlatform.ios => Uri.parse(AppReleaseConfig.iosStoreUrl),
+      UpdatePlatform.other => null,
+    };
   }
 
-  Uri? _normalizedStoreUri(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return null;
-    final uri = Uri.tryParse(raw.trim());
-    if (uri == null ||
-        uri.scheme != 'https' ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty) {
-      return null;
-    }
-
-    final host = uri.host.toLowerCase();
-    switch (_platform) {
-      case UpdatePlatform.android:
-        if (host != 'play.google.com') return null;
-        if (uri.queryParameters['id'] != androidPackageId) return null;
-        return Uri.https('play.google.com', '/store/apps/details', {
-          'id': androidPackageId,
-        });
-      case UpdatePlatform.ios:
-        if (host != 'apps.apple.com' && host != 'itunes.apple.com') {
-          return null;
-        }
-        final match = RegExp(r'/id(\d+)(?:/|$)').firstMatch(uri.path);
-        if (match == null || match.group(1) != iosAppStoreId) return null;
-        // Drop tracking/review query parameters; open the app listing itself.
-        return Uri.https(host, uri.path);
-      case UpdatePlatform.other:
-        return null;
-    }
-  }
-
-  /// Opens the official store listing. Returns false when no store could be
-  /// opened; the UI reports that gracefully and never claims an update landed.
+  /// Opens the exact official store listing. Returns false on failure; callers
+  /// must not claim that an update was installed.
   Future<bool> openStore(PlatformUpdateConfig? config) async {
-    final uri = resolveStoreUri(config);
-    if (uri == null) return false;
-
     if (_platform == UpdatePlatform.android) {
-      final marketUri = Uri.parse('market://details?id=$androidPackageId');
-      if (await _launch(marketUri)) return true;
+      final market = Uri.parse(AppReleaseConfig.androidMarketUrl);
+      if (await _launch(market)) return true;
+      return _launch(Uri.parse(AppReleaseConfig.androidStoreUrl));
     }
-    return _launch(uri);
+    if (_platform == UpdatePlatform.ios) {
+      return _launch(Uri.parse(AppReleaseConfig.iosStoreUrl));
+    }
+    return false;
   }
 
   Future<bool> _launch(Uri uri) async {
@@ -335,6 +438,33 @@ class AppUpdateService {
     } catch (_) {
       return false;
     }
+  }
+
+  Future<int?> _readInstalledVersionCode() async {
+    try {
+      return await _installedVersionCodeLoader();
+    } catch (_) {
+      // A non-numeric iOS CFBundleVersion must not break name comparison.
+      return null;
+    }
+  }
+
+  static StoreReleaseSource _defaultStoreSource(
+    UpdatePlatform platform,
+    http.Client client,
+    Duration timeout,
+  ) {
+    return switch (platform) {
+      UpdatePlatform.android => PlayStoreReleaseSource(
+        client: client,
+        timeout: timeout,
+      ),
+      UpdatePlatform.ios => AppleStoreReleaseSource(
+        client: client,
+        timeout: timeout,
+      ),
+      UpdatePlatform.other => const UnsupportedStoreReleaseSource(),
+    };
   }
 
   static UpdatePlatform _detectPlatform() {
@@ -348,6 +478,11 @@ class AppUpdateService {
   static Future<String> _loadInstalledVersion() async {
     final info = await PackageInfo.fromPlatform();
     return info.version;
+  }
+
+  static Future<int?> _loadInstalledVersionCode() async {
+    final info = await PackageInfo.fromPlatform();
+    return int.tryParse(info.buildNumber);
   }
 
   static Future<bool> _hasConnectivity() async {
